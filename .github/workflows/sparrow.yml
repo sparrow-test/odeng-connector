@@ -11,6 +11,8 @@ jobs:
       SPARROW_USER_ID: ${{ vars.SPARROW_USER_ID }}
       SPARROW_PASSWORD: ${{ secrets.SPARROW_PASSWORD }}
       SPARROW_PROJECT_KEY: odeng-connector
+      SPARROW_MODE: all
+      SPARROW_ENFORCEMENT: enforce
     steps:
       - uses: actions/checkout@v5
         with:
