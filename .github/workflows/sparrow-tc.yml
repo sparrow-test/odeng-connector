@@ -1,0 +1,127 @@
+# Sparrow transfer control connector test TC-48 (written by tc/run-tc.mjs).
+name: sparrow-tc
+on:
+  push:
+    branches: ["sparrow-tc/**"]
+jobs:
+  tc:
+    if: contains(github.event.head_commit.message, '[stc-run]')
+    runs-on: ["self-hosted","sparrow"]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Prepare TC wrappers
+        env:
+          STC_CFG_LAUNCHER: "~/sparrow/sparrow-cli"
+          STC_CFG_JAR: "~/sparrow/cli.jar"
+          STC_CFG_CONNECTOR: "~/sparrow/transfer-control.mjs"
+          STC_CFG_JAVA: ""
+          STC_CFG_NODE: ""
+        run: |
+          set -eu
+          # shellcheck disable=SC2088 # a literal ~ from the configuration is expanded here
+          x() { case $1 in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s/%s' "$HOME" "${1#\~/}" ;; *) printf '%s' "$1" ;; esac; }
+          d="$RUNNER_TEMP/stc-tc"
+          rm -rf "$d"
+          mkdir -p "$d"
+          node=$(x "${STC_CFG_NODE:-}")
+          [ -n "$node" ] || node=$(sed -n "s/^STC_NODE='\(.*\)'\$/\1/p" "$HOME/sparrow/sparrow-transfer-control" 2>/dev/null | head -n 1)
+          [ -n "$node" ] || node=$(command -v node || true)
+          [ -n "$node" ] && [ -x "$node" ] || { echo "::error::Node.js for the connector was not found (set runner.node)"; exit 1; }
+          connector=$(x "$STC_CFG_CONNECTOR")
+          [ -f "$connector" ] || { echo "::error::connector not found: $connector (set runner.connector)"; exit 1; }
+          java=$(x "${STC_CFG_JAVA:-}")
+          [ -n "$java" ] || java=$(command -v java || true)
+          # Recording wrapper: keeps the CLI arguments, the password file mode and a copy of the input
+          # file in $d (never the password), then runs the real program. STC_FAULT injects faults.
+          wrapper() {
+            { printf '#!/bin/sh\nREAL=%s\n' "'$2'"; cat <<'EOF'
+          d=${STC_TC_DIR:?}
+          : > "$d/args"
+          for a in "$@"; do printf '%s\0' "$a" >> "$d/args"; done
+          prev=''
+          for a in "$@"; do
+            case $prev in
+              -p) printf '%s\n' "$a" > "$d/pwpath"; stat -c %a "$a" > "$d/pwmode" 2>/dev/null || true ;;
+              -f) cp "$a" "$d/input.txt" 2>/dev/null || true ;;
+            esac
+            prev=$a
+          done
+          case ${STC_FAULT:-} in
+            no-result)
+              echo "[TC fault injection] the CLI gets a result path it cannot write"
+              n=$#; prev=''
+              for a in "$@"; do
+                if [ "$prev" = -o ]; then set -- "$@" /dev/null/stc-no-result.json; else set -- "$@" "$a"; fi
+                prev=$a
+              done
+              shift "$n" ;;
+            summary-error)
+              "$REAL" "$@"
+              rc=$?
+              res=''; prev=''
+              for a in "$@"; do [ "$prev" = -o ] && res=$a; prev=$a; done
+              "${STC_NODE:?}" -e '
+                const fs = require("fs"); const f = process.argv[1];
+                const doc = JSON.parse(fs.readFileSync(f, "utf8"));
+                doc.summary.ERROR = (doc.summary.ERROR || 0) + 1;
+                fs.writeFileSync(f, JSON.stringify(doc));' "$res" || { echo "[TC fault injection] no result file to change"; exit "$rc"; }
+              echo "[TC fault injection] summary.ERROR of the result file is increased by 1"
+              exit "$rc" ;;
+            exit3)
+              "$REAL" "$@"
+              echo "[TC fault injection] the CLI exit code is replaced with 3"
+              exit 3 ;;
+          esac
+          exec "$REAL" "$@"
+          EOF
+            } > "$1"
+            chmod 755 "$1"
+          }
+          wrapper "$d/cli" "$(x "$STC_CFG_LAUNCHER")"
+          [ -n "$java" ] && wrapper "$d/java" "$java"
+          {
+            echo "STC_TC_DIR=$d"
+            echo "STC_NODE=$node"
+            echo "STC_TC_CONNECTOR=$connector"
+            echo "STC_TC_JAR=$(x "$STC_CFG_JAR")"
+          } >> "$GITHUB_ENV"
+          echo "runner: $(hostname) node: $node connector: $connector java: ${java:-none}"
+      - name: Sparrow transfer control
+        env:
+          INPUT_SERVERURL: "https://192.168.150.20:10880"
+          INPUT_USERID: "gaejosim"
+          INPUT_PASSWORD: ${{ secrets.SPARROW_PASSWORD }}
+          INPUT_PROJECTKEY: "odeng-connector"
+          STC_CLI_KIND: "exe"
+        run: |
+          case ${STC_CLI_KIND:-exe} in
+            jar) INPUT_CLIPATH=$STC_TC_JAR ;;
+            *) INPUT_CLIPATH=$STC_TC_DIR/cli ;;
+          esac
+          export INPUT_CLIPATH
+          if [ "${STC_JAVA_KIND:-}" = wrapper ]; then INPUT_JAVAPATH=$STC_TC_DIR/java; export INPUT_JAVAPATH; fi
+          exec "$STC_NODE" "$STC_TC_CONNECTOR"
+      - name: TC diagnostics
+        if: always()
+        run: |
+          d=${STC_TC_DIR:-}
+          echo "##STC head=$(git rev-parse HEAD)"
+          if [ -n "$d" ] && [ -f "$d/args" ]; then
+            "$STC_NODE" -e 'const a=require("fs").readFileSync(process.argv[1],"utf8").split("\0").slice(0,-1);console.log("##STC args="+Buffer.from(JSON.stringify(a)).toString("base64"))' "$d/args"
+          else
+            echo "##STC args=none"
+          fi
+          [ -n "$d" ] && [ -f "$d/pwmode" ] && echo "##STC pwmode=$(cat "$d/pwmode")"
+          if [ -n "$d" ] && [ -f "$d/pwpath" ]; then
+            p=$(cat "$d/pwpath")
+            if [ -e "$p" ]; then echo "##STC pwleft=yes"; else echo "##STC pwleft=no"; fi
+            # shellcheck disable=SC2012 # names only, for the report
+            echo "##STC workfiles=$(ls -A "$(dirname "$p")" 2>/dev/null | tr '\n' ' ')"
+          fi
+          [ -n "$d" ] && [ -f "$d/input.txt" ] && echo "##STC input=$(base64 -w0 < "$d/input.txt")"
+          # Addresses of the runner host, for the Sparrow "version control system server IP" list.
+          echo "##STC hostip=$(hostname -I 2>/dev/null | tr -s ' ' | sed 's/ *$//')"
+          echo "##STC end"
